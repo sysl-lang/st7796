@@ -1,0 +1,43 @@
+// The ST7796 / ST7796S TFT controller — 320x480 over SPI, in sysl, with no C at all.
+//
+// There is no `dependencies` block because this depends on nothing. It is not tied to a
+// microcontroller, to a board, or to a graphics library: the controller turns up on ESP32 boards, on
+// STM32 kits and on bare panels, and it is the same driver on every one of them.
+//
+// This is the block a *consumer* writes to reach this package, and resolution for it is built
+// (`design/packages.md` §§ 3-6): a `sysl build` fetches the coordinate, selects by MVS, checks what
+// arrived against `sysl.sum`, and compiles it as more modules.
+//
+//     dependencies {
+//       st7796 { git = "github.com/sysl-lang/st7796", version = "0.1.0" }
+//     }
+//
+// The coordinate is identity rather than a URL, so it carries no `https://`, and the version is the
+// tag `v0.1.0` on this repository.
+
+package {
+  name    = "st7796"
+  version = "0.1.0"
+}
+
+// **There is no `requires` block, and the module declares `@no_alloc` outright.**
+//
+// A capability clause is a claim about what a library *does*, and what this one does is arithmetic on
+// bytes and calls to three function pointers its caller supplied. It opens no file, reads no clock,
+// asks the operating system for nothing, and never reaches a heap.
+//
+// **`@no_alloc` is what forced the callbacks to be `*extern` rather than closures**, and that is the
+// one design decision in this package worth reading the reason for. A `&Fn` is a trait object, and
+// the compiler cannot know whether one holds on to a slice it was handed — so every parameter array
+// in the driver would be promoted to the heap to outlive its frame. The compiler says so:
+//
+//     this view of 'none' is passed through a trait object, which may hold on to it, so the array
+//     would move to the heap to outlive the frame — and this module declared '@no_alloc', so there
+//     is nothing to move it into
+//
+// A display driver that allocates on every command is not one you want on a board with 520 KB and no
+// operating system, so the callbacks take a pointer and a length. The cost is that a caller's
+// implementation reaches its SPI instance through module storage rather than a capture — which is
+// what embedded code looks like anyway, there being one display.
+//
+// **It carries no `@link` directive**, because there is nothing to link: the whole driver is sysl.

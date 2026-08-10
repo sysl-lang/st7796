@@ -1,0 +1,394 @@
+// What the driver claims, asserted against a panel that is not there.
+//
+// **The whole point of the three-callback shape is this file.** A `Panel` whose functions record what
+// they were handed is a complete test double, so the init sequence, the window arithmetic, the pixel
+// counting and the colour conversion are all checked on a desktop with `sysl test .` — no board, no
+// SPI, no wiring.
+//
+// What it cannot check is whether the panel *likes* what it is sent. A wrong gamma byte, a missing
+// unlock, or a rotation that mirrors the picture, all produce a green suite and a bad display; only
+// hardware settles those. So these tests pin what is decidable — order, arithmetic, counts, bit
+// layout — and the init sequence's *values* are pinned against the transcription rather than defended
+// as correct.
+//
+// ## The recorder is module storage, because a `*extern` cannot capture
+//
+// That is the cost of the driver taking plain function pointers rather than closures, and it is the
+// same cost a real caller pays: an implementation reaches its SPI instance through module storage too.
+// It is also why the recording is fixed-size — a full-screen clear pushes 307,200 bytes, so the total
+// is counted and only the first few bytes are kept.
+
+module sh.sysl.st7796
+@no_alloc
+@tests
+
+// The command stream, flat: each command byte followed by its parameters.
+private var cmds: [512]u8
+private var cmds_n: usize = 0
+
+// The command bytes alone, and the parameter count of each.
+//
+// **This second recording exists because of a bug these tests caught**, and the reason is worth
+// keeping: a parameter can equal a command number. `CSCON` is `0xf0` and the positive gamma curve's
+// first parameter is also `0xf0`, so counting occurrences in the flat stream reports five unlocks
+// where there are four. `PGC` is `0xe0` and the *negative* curve's first parameter is `0xe0`, so
+// searching the flat stream for a command and reading the byte after it lands inside the wrong frame
+// and returns a plausible number that is entirely wrong. Walking frame by frame cannot do that.
+private var heads: [128]u8
+private var lens: [128]usize
+private var heads_n: usize = 0
+
+// Pixels are counted rather than kept; the first few are kept for the byte-order assertions.
+private var pix_head: [64]u8
+private var pix_n: usize = 0
+
+private var delays: [32]u32
+private var delays_n: usize = 0
+
+private reset_recorder()
+    cmds_n = 0
+    heads_n = 0
+    pix_n = 0
+    delays_n = 0
+
+private record_cmd(c: u8, params: *u8, n: usize)
+    heads[heads_n] = c
+    lens[heads_n] = n
+    heads_n += 1
+
+    cmds[cmds_n] = c
+    cmds_n += 1
+
+    for i in 0..<n
+        cmds[cmds_n] = params[i]
+        cmds_n += 1
+
+private record_pixels(data: *u8, n: usize)
+    for i in 0..<n
+        if pix_n + i < 64 then pix_head[pix_n + i] = data[i]
+
+    pix_n += n
+
+private record_delay(ms: u32)
+    delays[delays_n] = ms
+    delays_n += 1
+
+private recording(r: Rotation = Rotation.Portrait) -> Panel
+    reset_recorder()
+
+    panel(&record_cmd, &record_pixels, &record_delay, r)
+
+// How many times a command was sent, counted over the command bytes alone.
+private count_cmd(c: u8) -> usize
+    var n: usize = 0
+
+    for i in 0..<heads_n
+        if heads[i] == c then n += 1
+
+    n
+end count_cmd
+
+// Where a command's frame begins in the flat stream, or `cmds_n` if it was never sent.
+private frame_start(c: u8) -> usize
+    var at: usize = 0
+
+    for i in 0..<heads_n
+        if heads[i] == c then return at
+
+        at += 1 + lens[i]
+
+    cmds_n
+end frame_start
+
+// The k-th parameter of the first time a command was sent.
+private param(c: u8, k: usize) -> u8 = cmds[frame_start(c) + 1 + k]
+
+// -- geometry ------------------------------------------------------------------------------------
+
+@test("a portrait panel is the panel's own 320x480")
+portrait_is_the_native_size()
+    val p = recording()
+
+    assert_eq(p.width, 320)
+    assert_eq(p.height, 480)
+end portrait_is_the_native_size
+
+@test("a landscape panel exchanges the axes")
+landscape_exchanges_the_axes()
+    val p = recording(Rotation.Landscape)
+
+    assert_eq(p.width, 480)
+    assert_eq(p.height, 320)
+end landscape_exchanges_the_axes
+
+@test("every rotation sets BGR, because the panel is wired that way")
+every_rotation_is_bgr()
+    // A driver that leaves this clear shows red and blue exchanged, which reads as a colour bug in
+    // whatever is drawing rather than as a MADCTL byte.
+    assert((madctl(Rotation.Portrait) & MADCTL_BGR) != 0)
+    assert((madctl(Rotation.Landscape) & MADCTL_BGR) != 0)
+    assert((madctl(Rotation.PortraitFlipped) & MADCTL_BGR) != 0)
+    assert((madctl(Rotation.LandscapeFlipped) & MADCTL_BGR) != 0)
+end every_rotation_is_bgr
+
+@test("only the landscape rotations exchange rows and columns")
+only_landscape_sets_mv()
+    assert((madctl(Rotation.Portrait) & MADCTL_MV) == 0)
+    assert((madctl(Rotation.PortraitFlipped) & MADCTL_MV) == 0)
+    assert((madctl(Rotation.Landscape) & MADCTL_MV) != 0)
+    assert((madctl(Rotation.LandscapeFlipped) & MADCTL_MV) != 0)
+end only_landscape_sets_mv
+
+// -- initialisation ------------------------------------------------------------------------------
+
+@test("init opens with a reset and a sleep-out, each followed by its delay")
+init_resets_then_leaves_sleep()
+    var p = recording()
+
+    init(&p)
+
+    // The datasheet's order: 120 ms settle, reset, 120 ms, sleep-out, 120 ms.
+    assert_eq(heads[0], SWRESET)
+    assert_eq(heads[1], SLPOUT)
+    assert_eq(delays[0], 120)
+    assert_eq(delays[1], 120)
+    assert_eq(delays[2], 120)
+end init_resets_then_leaves_sleep
+
+@test("init unlocks the extension registers and locks them again")
+init_gates_the_extension_registers()
+    var p = recording()
+
+    init(&p)
+
+    // Four CSCON commands: 0xc3 then 0x96 to open, 0x3c then 0x69 to close. Everything between them is
+    // silently refused if the gate is not open, so the count is what matters.
+    assert_eq(count_cmd(CSCON), usize(4))
+    assert_eq(param(CSCON, 0), 0xc3)
+end init_gates_the_extension_registers
+
+@test("init selects 16 bits per pixel, which is what every push assumes")
+init_selects_rgb565()
+    var p = recording()
+
+    init(&p)
+
+    assert_eq(param(COLMOD, 0), 0x55)
+end init_selects_rgb565
+
+@test("init leaves the display on")
+init_ends_with_the_display_on()
+    var p = recording()
+
+    init(&p)
+
+    assert_eq(heads[heads_n - 1], DISPON)
+end init_ends_with_the_display_on
+
+@test("init sends the rotation it was built with")
+init_sends_its_rotation()
+    var p = recording(Rotation.Landscape)
+
+    init(&p)
+
+    assert_eq(param(MADCTL, 0), madctl(Rotation.Landscape))
+end init_sends_its_rotation
+
+@test("init sends both gamma curves, and neither is truncated")
+init_sends_both_gamma_curves()
+    var p = recording()
+
+    init(&p)
+
+    // The values are the manufacturer's tuning and are not derivable, so what is pinned is that both
+    // curves are sent once and that the fourteenth byte of each arrived.
+    assert_eq(count_cmd(PGC), usize(1))
+    assert_eq(count_cmd(NGC), usize(1))
+    assert_eq(param(PGC, 0), 0xf0)
+    assert_eq(param(NGC, 0), 0xe0)
+    assert_eq(param(PGC, 13), 0x1b)
+    assert_eq(param(NGC, 13), 0x1b)
+end init_sends_both_gamma_curves
+
+// -- the window ----------------------------------------------------------------------------------
+
+@test("a window sends the column and row pairs the panel expects")
+window_sends_caset_and_raset()
+    var p = recording()
+
+    assert(set_window(&p, 16, 32, 4, 8))
+
+    // CASET with x0 and x1 as big-endian pairs, RASET the same, then RAMWR to leave the panel waiting.
+    assert_eq(heads[0], CASET)
+    assert_eq(param(CASET, 0), 0)     // x0 high
+    assert_eq(param(CASET, 1), 16)    // x0 low
+    assert_eq(param(CASET, 2), 0)     // x1 high
+    assert_eq(param(CASET, 3), 19)    // x1 low -- inclusive, so 16 + 4 - 1
+    assert_eq(param(RASET, 1), 32)
+    assert_eq(param(RASET, 3), 39)    // 32 + 8 - 1
+    assert_eq(heads[2], RAMWR)
+end window_sends_caset_and_raset
+
+@test("a coordinate past 255 keeps its high byte")
+window_sends_both_bytes_of_a_wide_coordinate()
+    var p = recording()
+
+    assert(set_window(&p, 300, 400, 2, 2))
+
+    assert_eq(param(CASET, 0), 1)     // 300 >> 8
+    assert_eq(param(CASET, 1), 44)    // 300 & 0xff
+    assert_eq(param(RASET, 0), 1)     // 400 >> 8
+    assert_eq(param(RASET, 1), 144)   // 400 & 0xff
+end window_sends_both_bytes_of_a_wide_coordinate
+
+@test("a window is clipped to the panel rather than wrapping the address counter")
+window_is_clipped()
+    var p = recording()
+
+    // 300 + 100 runs off a 320-wide panel. Left alone the controller wraps its address counter, and
+    // the corruption lands somewhere unrelated to the mistake.
+    assert(set_window(&p, 300, 0, 100, 2))
+
+    assert_eq(param(CASET, 2), 1)     // x1 high -- 319
+    assert_eq(param(CASET, 3), 63)    // x1 low
+end window_is_clipped
+
+@test("an empty or off-panel window is refused, and sends nothing")
+window_refuses_the_impossible()
+    var p = recording()
+
+    assert(!set_window(&p, 0, 0, 0, 10))
+    assert(!set_window(&p, 0, 0, 10, 0))
+    assert(!set_window(&p, 320, 0, 10, 10))
+    assert(!set_window(&p, 0, 480, 10, 10))
+    assert_eq(heads_n, usize(0))
+end window_refuses_the_impossible
+
+// -- filling -------------------------------------------------------------------------------------
+
+@test("a rectangle pushes exactly two bytes per pixel")
+fill_rect_pushes_two_bytes_a_pixel()
+    var p = recording()
+
+    assert(fill_rect(&p, 0, 0, 10, 7, RED))
+
+    assert_eq(pix_n, usize(10 * 7 * 2))
+end fill_rect_pushes_two_bytes_a_pixel
+
+@test("a fill that is not a multiple of the chunk pushes the remainder too")
+fill_pushes_the_remainder()
+    var p = recording()
+
+    // CHUNK is 64, so 100 pixels is one full chunk and a 36-pixel tail. Dropping that tail is the
+    // obvious way to write this loop wrong.
+    assert(set_window(&p, 0, 0, 100, 1))
+    fill(&p, 100, BLUE)
+
+    assert_eq(pix_n, usize(200))
+end fill_pushes_the_remainder
+
+@test("a fill sends the colour big-endian, as the panel reads it")
+fill_sends_big_endian()
+    var p = recording()
+
+    assert(fill_rect(&p, 0, 0, 2, 1, RED))
+
+    assert_eq(pix_head[0], 0xf8)
+    assert_eq(pix_head[1], 0x00)
+    assert_eq(pix_head[2], 0xf8)
+    assert_eq(pix_head[3], 0x00)
+end fill_sends_big_endian
+
+@test("a rectangle running off the panel fills only the part that is on it")
+fill_rect_fills_only_what_is_on_screen()
+    var p = recording()
+
+    // Ten wide from x=315 on a 320-wide panel is five columns.
+    assert(fill_rect(&p, 315, 0, 10, 3, WHITE))
+
+    assert_eq(pix_n, usize(5 * 3 * 2))
+end fill_rect_fills_only_what_is_on_screen
+
+@test("clearing covers every pixel exactly once")
+clear_covers_the_panel()
+    var p = recording()
+
+    clear(&p, BLACK)
+
+    assert_eq(pix_n, usize(320) * usize(480) * usize(2))
+end clear_covers_the_panel
+
+// -- colour --------------------------------------------------------------------------------------
+
+@test("rgb565 packs five, six and five bits")
+rgb565_packs_the_components()
+    assert_eq(rgb565(255, 255, 255), 0xffff)
+    assert_eq(rgb565(0, 0, 0), 0x0000)
+    assert_eq(rgb565(255, 0, 0), 0xf800)
+    assert_eq(rgb565(0, 255, 0), 0x07e0)
+    assert_eq(rgb565(0, 0, 255), 0x001f)
+end rgb565_packs_the_components
+
+@test("rgb565 discards the low bits rather than rounding")
+rgb565_truncates()
+    // Green has six bits, so its low two are dropped; red and blue lose three.
+    assert_eq(rgb565(0, 0b11111100, 0), rgb565(0, 0b11111111, 0))
+    assert_eq(rgb565(0b11111000, 0, 0), rgb565(0b11111111, 0, 0))
+end rgb565_truncates
+
+// -- the seam with a rasterizer ---------------------------------------------------------------------
+
+@test("an ARGB32 band is read as B, G, R, A and pushed as RGB565")
+argb32_is_little_endian_bgra()
+    var p = recording()
+
+    // One opaque red pixel, as a little-endian 0xffff0000 sits in memory.
+    var band: [4]u8 = [0x00, 0x00, 0xff, 0xff]
+
+    assert_eq(push_argb32(&p, band[..]), usize(1))
+    assert_eq(pix_n, usize(2))
+    assert_eq(pix_head[0], 0xf8)
+    assert_eq(pix_head[1], 0x00)
+end argb32_is_little_endian_bgra
+
+@test("an ARGB32 band pushes one pixel per four bytes")
+argb32_pushes_one_pixel_per_four_bytes()
+    var p = recording()
+    var band: [40]u8
+
+    assert_eq(push_argb32(&p, band[..]), usize(10))
+    assert_eq(pix_n, usize(20))
+end argb32_pushes_one_pixel_per_four_bytes
+
+@test("a trailing partial pixel is ignored rather than guessed at")
+argb32_ignores_a_partial_pixel()
+    var p = recording()
+    var band: [10]u8
+
+    assert_eq(push_argb32(&p, band[..]), usize(2))
+    assert_eq(pix_n, usize(4))
+end argb32_ignores_a_partial_pixel
+
+@test("a band longer than one chunk is pushed whole")
+argb32_spans_chunks()
+    var p = recording()
+
+    // A hundred pixels against a 64-pixel chunk.
+    var band: [400]u8
+
+    assert_eq(push_argb32(&p, band[..]), usize(100))
+    assert_eq(pix_n, usize(200))
+end argb32_spans_chunks
+
+// -- display control -------------------------------------------------------------------------------
+
+@test("inversion sends the command the argument asks for")
+invert_sends_on_or_off()
+    var p = recording()
+
+    invert(&p, true)
+    invert(&p, false)
+
+    assert_eq(heads[0], INVON)
+    assert_eq(heads[1], INVOFF)
+end invert_sends_on_or_off

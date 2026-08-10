@@ -1,0 +1,359 @@
+// The ST7796 and ST7796S TFT controller — 320x480 over SPI, in sysl, with no C and no dependency on
+// any particular microcontroller.
+//
+// The controller is not a Pico part. The same silicon turns up on ESP32 boards, on STM32 kits and on
+// bare panels, and it is the same driver on all of them, so this package knows nothing about which
+// GPIO is chip-select or which SPI block is wired to it. **It knows how to talk to an ST7796 and
+// nothing about how bytes get there.**
+//
+// ## How bytes get there
+//
+// A `Panel` is built from three functions the caller supplies. That is the whole of the hardware
+// interface, and it is deliberately not an SPI abstraction: no shared bus trait has to exist for this
+// package to work, and if one is introduced later the caller wires it to these three without this
+// package changing.
+//
+//     send_cmd(cmd, params, n)   one command byte with DC low, then n parameters with DC high
+//     send_pixels(data, n)       a run of n pixel bytes with DC high
+//     delay_ms(ms)               block for a while
+//
+// **They are `*extern` function pointers taking a pointer and a length, not closures taking a slice,
+// and that is not a stylistic preference — it is what makes the driver usable on a microcontroller.**
+// A `&Fn` is a trait object, and the compiler cannot know whether one holds on to a slice it is
+// handed; so every parameter array in this file would be promoted to the heap to outlive its frame,
+// and a display driver that allocates on every command is not one you want on a board with 520 KB and
+// no operating system. The compiler says so plainly if you try it:
+//
+//     this view of 'none' is passed through a trait object, which may hold on to it, so the array
+//     would move to the heap to outlive the frame
+//
+// A `*extern` cannot capture, which means a caller's implementation reaches its SPI instance through
+// module storage rather than through a capture. On an embedded target there is one display, so that
+// is what the code looks like anyway.
+//
+// **`delay_ms` is the third, and the datasheet is why.** A reset needs 120 ms before anything else is
+// legal, and sleep-out needs another 120 ms; a caller that skips them gets a panel that initialises
+// intermittently, which is the worst way for this to fail. Making the driver ask for the wait is what
+// stops it being forgotten.
+//
+// ## It is testable without a panel
+//
+// A `Panel` whose three functions merely record what they were given is a complete test double, so
+// the init sequence, the window arithmetic and the pixel counting are all checked on a desktop with
+// `sysl test .`. See `tests.sysl`. That is the reason for this shape as much as portability is.
+
+module sh.sysl.st7796
+@no_alloc
+
+import sysl.slices.as_ptr
+
+// ## Commands
+//
+// Only the ones this driver sends. The datasheet's own names, and its own numbers.
+
+const SWRESET: u8 = 0x01   // software reset
+const SLPOUT: u8  = 0x11   // leave sleep
+const NORON: u8   = 0x13   // normal display mode
+const INVOFF: u8  = 0x20   // inversion off
+const INVON: u8   = 0x21   // inversion on
+const DISPOFF: u8 = 0x28   // display off
+const DISPON: u8  = 0x29   // display on
+const CASET: u8   = 0x2a   // column address set
+const RASET: u8   = 0x2b   // row address set
+const RAMWR: u8   = 0x2c   // write to frame memory
+const MADCTL: u8  = 0x36   // memory data access control — this is what rotation is
+const COLMOD: u8  = 0x3a   // interface pixel format
+
+// The extension-command gate. The ST7796 hides its power, gamma and display-function registers behind
+// a two-step unlock, and re-locks them when initialisation is done.
+const CSCON: u8   = 0xf0
+
+const PWR2: u8    = 0xc1
+const PWR3: u8    = 0xc2
+const VCMPCTL: u8 = 0xc5
+const DFC: u8     = 0xb6
+const DOC: u8     = 0xe8
+const INVCTR: u8  = 0xb4
+const PGC: u8     = 0xe0   // positive gamma
+const NGC: u8     = 0xe1   // negative gamma
+
+// ## MADCTL bits, which are what a rotation is
+//
+// The panel has no notion of rotation. It has an address counter, and these bits say which way it
+// walks — so a rotation is a MADCTL byte plus a swap of the width and height this driver believes in.
+
+const MADCTL_MY: u8  = 0x80   // row address order
+const MADCTL_MX: u8  = 0x40   // column address order
+const MADCTL_MV: u8  = 0x20   // row/column exchange
+const MADCTL_ML: u8  = 0x10   // vertical refresh order
+const MADCTL_BGR: u8 = 0x08   // the panel's subpixels are BGR, not RGB
+
+// The physical panel, before any exchange of axes.
+const NATIVE_WIDTH: u16  = 320
+const NATIVE_HEIGHT: u16 = 480
+
+// Which way up the picture is.
+//
+// `Portrait` is the panel's own orientation, 320 wide and 480 tall. The two landscape values exchange
+// the axes and are 480x320.
+enum Rotation
+    Portrait
+    Landscape
+    PortraitFlipped
+    LandscapeFlipped
+end Rotation
+
+// The MADCTL byte a rotation asks for. BGR is set in every one of them: these panels are wired BGR,
+// and a driver that leaves it clear shows a picture with red and blue exchanged — which looks like a
+// colour-conversion bug and is not one.
+madctl(r: Rotation) -> u8 =
+    r match
+        Rotation.Portrait -> MADCTL_MX | MADCTL_BGR
+        Rotation.Landscape -> MADCTL_MV | MADCTL_BGR
+        Rotation.PortraitFlipped -> MADCTL_MY | MADCTL_BGR
+        Rotation.LandscapeFlipped -> MADCTL_MV | MADCTL_MX | MADCTL_MY | MADCTL_BGR
+
+// A panel, and the three functions that reach it.
+//
+// `width` and `height` are what the *rotation* makes them, so a caller draws in the coordinates it
+// can see rather than translating.
+struct Panel
+    send_cmd: *extern(u8, *u8, usize) -> unit
+    send_pixels: *extern(*u8, usize) -> unit
+    delay_ms: *extern(u32) -> unit
+    width: u16
+    height: u16
+    rotation: Rotation
+end Panel
+
+// Build a panel from its three functions. Nothing is sent until `init`.
+panel(send_cmd: *extern(u8, *u8, usize) -> unit, send_pixels: *extern(*u8, usize) -> unit,
+      delay_ms: *extern(u32) -> unit, rotation: Rotation = Rotation.Portrait) -> Panel
+    val swapped = rotation match
+        Rotation.Landscape -> true
+        Rotation.LandscapeFlipped -> true
+        _ -> false
+
+    Panel(
+        send_cmd,
+        send_pixels,
+        delay_ms,
+        if swapped then NATIVE_HEIGHT else NATIVE_WIDTH,
+        if swapped then NATIVE_WIDTH else NATIVE_HEIGHT,
+        rotation
+    )
+end panel
+
+// A command with no parameters, which is most of them.
+private cmd(p: *Panel, c: u8)
+    var none: [0]u8 = []
+
+    p.send_cmd(c, as_ptr(none[..]), none.len)
+
+// A command with one parameter byte, which is most of the rest.
+private cmd1(p: *Panel, c: u8, a: u8)
+    var one: [1]u8 = [0]
+
+    one[0] = a
+    p.send_cmd(c, as_ptr(one[..]), one.len)
+
+// ## Initialisation
+//
+// The sequence is the ST7796's documented one, in the order the datasheet gives and with the delays it
+// asks for. It is transcribed rather than invented: the same order appears in every working driver for
+// this controller, and the parts that look arbitrary — the gamma curves especially — are the
+// manufacturer's tuning for these panels and are not adjustable by reasoning.
+//
+// **The two `CSCON` pairs are a gate, not settings.** `0xc3` then `0x96` unlocks the extension
+// registers; `0x3c` then `0x69` locks them again. Everything between them is refused if the gate is
+// not open, silently, which is the failure this comment exists to prevent somebody rediscovering.
+init(p: *Panel)
+    p.delay_ms(120)
+    cmd(p, SWRESET)
+    p.delay_ms(120)
+
+    cmd(p, SLPOUT)
+    p.delay_ms(120)
+
+    cmd1(p, CSCON, 0xc3)          // unlock the extension registers
+    cmd1(p, CSCON, 0x96)
+
+    cmd1(p, MADCTL, madctl(p.rotation))
+    cmd1(p, COLMOD, 0x55)         // 16 bits per pixel, which is what RGB565 is
+    cmd1(p, INVCTR, 0x01)         // 1-dot column inversion
+
+    var dfc: [3]u8 = [0x80, 0x02, 0x3b]
+    p.send_cmd(DFC, as_ptr(dfc[..]), dfc.len)
+
+    var doc: [8]u8 = [0x40, 0x8a, 0x00, 0x00, 0x29, 0x19, 0xa5, 0x33]
+    p.send_cmd(DOC, as_ptr(doc[..]), doc.len)
+
+    cmd1(p, PWR2, 0x06)
+    cmd1(p, PWR3, 0xa7)
+    cmd1(p, VCMPCTL, 0x18)
+    p.delay_ms(120)
+
+    var pgc: [14]u8 = [0xf0, 0x09, 0x0b, 0x06, 0x04, 0x15, 0x2f, 0x54, 0x42, 0x3c, 0x17, 0x14, 0x18, 0x1b]
+    p.send_cmd(PGC, as_ptr(pgc[..]), pgc.len)
+
+    var ngc: [14]u8 = [0xe0, 0x09, 0x0b, 0x06, 0x04, 0x03, 0x2b, 0x43, 0x42, 0x3b, 0x16, 0x14, 0x17, 0x1b]
+    p.send_cmd(NGC, as_ptr(ngc[..]), ngc.len)
+    p.delay_ms(120)
+
+    cmd1(p, CSCON, 0x3c)          // lock them again
+    cmd1(p, CSCON, 0x69)
+    p.delay_ms(120)
+
+    cmd(p, DISPON)
+end init
+
+// ## Colour
+//
+// The panel takes RGB565, big-endian on the wire.
+
+// Pack eight-bit components into the panel's own format. The low bits are discarded, which is what
+// 16-bit colour is.
+rgb565(r: u8, g: u8, b: u8) -> u16 =
+    (u16(r & 0xf8) << 8) | (u16(g & 0xfc) << 3) | u16(b >> 3)
+
+const BLACK: u16 = 0x0000
+const WHITE: u16 = 0xffff
+const RED: u16   = 0xf800
+const GREEN: u16 = 0x07e0
+const BLUE: u16  = 0x001f
+
+// ## Addressing
+//
+// A drawing operation is a window followed by pixels: the panel holds an address counter that walks
+// the rectangle set here, so the pixels that follow need carry no coordinates.
+
+// Set the rectangle the next pixels fill, and leave the panel expecting them.
+//
+// **The rectangle is clipped to the panel and an empty one is refused**, answering `false`. That is
+// deliberate rather than defensive: an out-of-range window makes the controller wrap its address
+// counter, so a single bad rectangle corrupts a part of the screen unrelated to the mistake, and the
+// picture that results looks nothing like the bug that caused it.
+set_window(p: *Panel, x: u16, y: u16, w: u16, h: u16) -> bool
+    if w == 0 || h == 0 then return false
+    if x >= p.width || y >= p.height then return false
+
+    val x1 = if u32(x) + u32(w) > u32(p.width) then p.width - 1 else x + w - 1
+    val y1 = if u32(y) + u32(h) > u32(p.height) then p.height - 1 else y + h - 1
+
+    var cols: [4]u8 = [0, 0, 0, 0]
+    cols[0] = u8(x >> 8)
+    cols[1] = u8(x & 0xff)
+    cols[2] = u8(x1 >> 8)
+    cols[3] = u8(x1 & 0xff)
+    p.send_cmd(CASET, as_ptr(cols[..]), cols.len)
+
+    var rows: [4]u8 = [0, 0, 0, 0]
+    rows[0] = u8(y >> 8)
+    rows[1] = u8(y & 0xff)
+    rows[2] = u8(y1 >> 8)
+    rows[3] = u8(y1 & 0xff)
+    p.send_cmd(RASET, as_ptr(rows[..]), rows.len)
+
+    var none: [0]u8 = []
+    p.send_cmd(RAMWR, as_ptr(none[..]), none.len)
+
+    true
+end set_window
+
+// ## Pushing pixels
+//
+// Three ways in, depending on what the caller already has.
+
+// Bytes that are already RGB565, big-endian — straight through.
+push(p: *Panel, data: []u8) = p.send_pixels(as_ptr(data), data.len)
+
+// The size of the buffer the fills below push through, in pixels. Two bytes each, so 128 bytes of
+// stack. It is a compromise with nothing clever behind it: large enough that a full-screen clear is
+// not 153,600 one-pixel calls, small enough to sit on the stack of a microcontroller.
+const CHUNK: usize = 64
+
+// Fill the current window with one colour, `count` pixels of it.
+//
+// The window must already be set. This is what `clear` and `fill_rect` are built from, and it is
+// public because a caller that has just set its own window may want it too.
+fill(p: *Panel, count: usize, colour: u16)
+    var chunk: [128]u8
+    val hi = u8(colour >> 8)
+    val lo = u8(colour & 0xff)
+
+    for i in 0..<CHUNK
+        chunk[i * 2] = hi
+        chunk[i * 2 + 1] = lo
+
+    var left = count
+
+    while left >= CHUNK
+        p.send_pixels(as_ptr(chunk[0..<CHUNK * 2]), CHUNK * 2)
+        left -= CHUNK
+
+    if left > 0 then p.send_pixels(as_ptr(chunk[0..<left * 2]), left * 2)
+end fill
+
+// Paint a rectangle. Answers false if it is entirely off the panel.
+fill_rect(p: *Panel, x: u16, y: u16, w: u16, h: u16, colour: u16) -> bool
+    if !set_window(p, x, y, w, h) then return false
+
+    val cw = if u32(x) + u32(w) > u32(p.width) then p.width - x else w
+    val ch = if u32(y) + u32(h) > u32(p.height) then p.height - y else h
+
+    fill(p, usize(cw) * usize(ch), colour)
+    true
+end fill_rect
+
+// Paint the whole panel.
+clear(p: *Panel, colour: u16)
+    if set_window(p, 0, 0, p.width, p.height) then
+        fill(p, usize(p.width) * usize(p.height), colour)
+
+// ## The seam with a rasterizer
+//
+// A 2D graphics library draws into 32-bit ARGB; this panel wants 16-bit RGB565. Something has to
+// convert, and it is this package rather than the rasterizer's binding — that binding should stay a
+// faithful binding, and this is the only place the two ever touch.
+//
+// **Converting during the push is what avoids a second full-size buffer**, which matters: a 320x480
+// surface at 32bpp is 600 KiB, more than the RP2350 has. So a caller renders a horizontal band, hands
+// it here, and reuses it.
+
+// Push a band of premultiplied ARGB32, converting as it goes.
+//
+// **The byte order is B, G, R, A** — that is what a little-endian machine's 32-bit ARGB looks like in
+// memory, and it is what PlutoVG's `PLUTOVG_FORMAT_ARGB32` produces. Alpha is ignored: the panel has
+// nothing to blend against, and a band arriving here has already been composited.
+//
+// Answers the number of pixels pushed. A trailing partial pixel is ignored rather than guessed at.
+push_argb32(p: *Panel, band: []u8) -> usize
+    var chunk: [128]u8
+    val pixels = band.len / 4
+    var done: usize = 0
+
+    while done < pixels
+        val n = if pixels - done > CHUNK then CHUNK else pixels - done
+
+        for i in 0..<n
+            val at = (done + i) * 4
+            val c = rgb565(band[at + 2], band[at + 1], band[at])
+
+            chunk[i * 2] = u8(c >> 8)
+            chunk[i * 2 + 1] = u8(c & 0xff)
+
+        p.send_pixels(as_ptr(chunk[0..<n * 2]), n * 2)
+        done += n
+
+    done
+end push_argb32
+
+// ## Display control
+
+// Turn the picture off without losing what is in frame memory, and back on again.
+display_on(p: *Panel) = cmd(p, DISPON)
+display_off(p: *Panel) = cmd(p, DISPOFF)
+
+// Invert every pixel. Cheap, immediate, and the quickest way to tell from across a room that a board
+// is alive and the driver is reaching it.
+invert(p: *Panel, on: bool) = cmd(p, if on then INVON else INVOFF)
