@@ -5,7 +5,7 @@ particular microcontroller.
 
 ```
 dependencies {
-  st7796 { git = "github.com/sysl-lang/st7796", version = "0.1.0" }
+  st7796 { git = "github.com/sysl-lang/st7796", version = "0.1.1" }
 }
 ```
 

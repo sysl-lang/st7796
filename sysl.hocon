@@ -9,15 +9,16 @@
 // arrived against `sysl.sum`, and compiles it as more modules.
 //
 //     dependencies {
-//       st7796 { git = "github.com/sysl-lang/st7796", version = "0.1.0" }
+//       st7796 { git = "github.com/sysl-lang/st7796", version = "0.1.1" }
 //     }
 //
 // The coordinate is identity rather than a URL, so it carries no `https://`, and the version is the
-// tag `v0.1.0` on this repository.
+// tag `v0.1.1` on this repository.
 
 package {
   name    = "st7796"
-  version = "0.1.0"
+  version = "0.1.1"
+  sysl    = "0.6.0"
 }
 
 // **There is no `requires` block, and the module declares `@no_alloc` outright.**
