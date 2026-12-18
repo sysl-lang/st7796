@@ -118,8 +118,8 @@ madctl(r: Rotation) -> u8 =
 // `width` and `height` are what the *rotation* makes them, so a caller draws in the coordinates it
 // can see rather than translating.
 struct Panel
-    send_cmd: *extern(u8, *u8, usize) -> unit
-    send_pixels: *extern(*u8, usize) -> unit
+    send_cmd: *extern(u8, *const u8, usize) -> unit
+    send_pixels: *extern(*const u8, usize) -> unit
     delay_ms: *extern(u32) -> unit
     width: u16
     height: u16
@@ -127,7 +127,7 @@ struct Panel
 end Panel
 
 // Build a panel from its three functions. Nothing is sent until `init`.
-panel(send_cmd: *extern(u8, *u8, usize) -> unit, send_pixels: *extern(*u8, usize) -> unit,
+panel(send_cmd: *extern(u8, *const u8, usize) -> unit, send_pixels: *extern(*const u8, usize) -> unit,
       delay_ms: *extern(u32) -> unit, rotation: Rotation = Rotation.Portrait) -> Panel
     val swapped = rotation match
         Rotation.Landscape -> true

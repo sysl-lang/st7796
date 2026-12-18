@@ -5,7 +5,7 @@ particular microcontroller.
 
 ```
 dependencies {
-  st7796 { git = "github.com/sysl-lang/st7796", version = "0.1.1" }
+  st7796 { git = "github.com/sysl-lang/st7796", version = "0.1.2" }
 }
 ```
 
@@ -27,12 +27,12 @@ fill_rect(&display, 10, 10, 100, 40, WHITE)
 Where the caller writes, for its own chip:
 
 ```sysl
-send_cmd(c: u8, params: *u8, n: usize)
+send_cmd(c: u8, params: *const u8, n: usize)
     dc_low(); cs_low(); spi_write_byte(c); dc_high()
     for i in 0..<n do spi_write_byte(params[i])
     cs_high()
 
-send_pixels(data: *u8, n: usize)
+send_pixels(data: *const u8, n: usize)
     dc_high(); cs_low()
     for i in 0..<n do spi_write_byte(data[i])
     cs_high()

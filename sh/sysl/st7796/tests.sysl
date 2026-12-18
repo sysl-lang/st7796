@@ -51,7 +51,7 @@ private reset_recorder()
     pix_n = 0
     delays_n = 0
 
-private record_cmd(c: u8, params: *u8, n: usize)
+private record_cmd(c: u8, params: *const u8, n: usize)
     heads[heads_n] = c
     lens[heads_n] = n
     heads_n += 1
@@ -63,7 +63,7 @@ private record_cmd(c: u8, params: *u8, n: usize)
         cmds[cmds_n] = params[i]
         cmds_n += 1
 
-private record_pixels(data: *u8, n: usize)
+private record_pixels(data: *const u8, n: usize)
     for i in 0..<n
         if pix_n + i < 64 then pix_head[pix_n + i] = data[i]
 
